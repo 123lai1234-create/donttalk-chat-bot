@@ -218,7 +218,7 @@ def build_reply(text: str) -> str:
             "- 查股票即時報價（直接給 ticker）\n"
             "- 回答關於本站的任何問題\n\n"
             "問我任何東西試試？\n\n"
-            "_註：目前 LLM 連線異常（key 被平台標記），先用站內知識庫 fallback。Key 通了會自動切到 LLM。_"
+            "_目前模型服務未能提供可用回覆，暫由站內知識庫回答。_"
         )
 
     # Site intro
@@ -256,7 +256,7 @@ def build_reply(text: str) -> str:
         "- 「查 2330 股價」\n"
         "- 「你有做哪些音樂」\n\n"
         "或直接看：[/works](/works)\n\n"
-        "_註：目前 LLM 連線異常（key 被平台標記），先用站內知識庫 fallback。Key 通了會自動切到 LLM。_"
+        "_目前模型服務未能提供可用回覆，暫由站內知識庫回答。_"
     )
 
 
