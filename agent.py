@@ -53,6 +53,67 @@ def _to_openai_messages(history: list[dict], user_msg: str, rag_context: str = "
     return msgs
 
 
+def _parse_json_completion(body: bytes) -> dict | None:
+    try:
+        payload = json.loads(body)
+    except (ValueError, UnicodeError):
+        return None
+    if not isinstance(payload, dict) or payload.get("error"):
+        return None
+    choices = payload.get("choices")
+    if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+        return None
+    choice = choices[0]
+    message = choice.get("message")
+    if not isinstance(message, dict):
+        return None
+    content = message.get("content")
+    tool_calls = message.get("tool_calls")
+    if not (isinstance(content, str) and content.strip()) and not tool_calls:
+        return None
+    if content is not None and not isinstance(content, str):
+        return None
+    if tool_calls is not None:
+        if not isinstance(tool_calls, list):
+            return None
+        for call in tool_calls:
+            if not isinstance(call, dict) or not isinstance(call.get("id"), str):
+                return None
+            function = call.get("function")
+            if not isinstance(function, dict) or not all(
+                isinstance(function.get(key), str) for key in ("name", "arguments")
+            ):
+                return None
+    return {
+        "finish_reason": choice.get("finish_reason"),
+        "delta": {
+            "content": content,
+            "tool_calls": [
+                {**call, "index": index} for index, call in enumerate(tool_calls or [])
+            ],
+        },
+    }
+
+
+async def _completion_choices(resp: httpx.Response, json_completion: dict | None) -> AsyncIterator[dict]:
+    if json_completion is not None:
+        yield json_completion
+        return
+    async for line in resp.aiter_lines():
+        if not line.startswith("data:"):
+            continue
+        data = line[5:].strip()
+        if data == "[DONE]":
+            return
+        try:
+            event = json.loads(data)
+        except json.JSONDecodeError:
+            continue
+        choices = event.get("choices") if isinstance(event, dict) else None
+        if isinstance(choices, list) and choices and isinstance(choices[0], dict):
+            yield choices[0]
+
+
 async def stream_chat(history: list[dict], user_msg: str) -> AsyncIterator[dict]:
     """Yield SSE events. Each event is a dict that the caller serializes."""
     if not config.OPENAI_API_KEY:
@@ -103,49 +164,25 @@ async def stream_chat(history: list[dict], user_msg: str) -> AsyncIterator[dict]
                     headers=headers,
                     json=payload,
                 ) as resp:
-                    # Some providers (e.g. devcto.com) return 200 but the body
-                    # is a single-line JSON error (not SSE). Detect that first.
-                    content_type = resp.headers.get("content-type", "")
-                    if "text/event-stream" not in content_type:
-                        body = await resp.aread()
-                        raw = body.decode("utf-8", errors="replace")
-                        try:
-                            j = json.loads(raw)
-                        except json.JSONDecodeError:
-                            j = {}
-                        err_msg = (j.get("error") or {}).get("message") or raw[:200]
-                        if resp.status_code >= 400 or (j.get("error") and "choices" not in j):
-                            llm_error_msg = f"LLM non-SSE {resp.status_code}: {err_msg[:200]}"
+                    if resp.status_code >= 400:
+                        llm_error_msg = f"LLM HTTP {resp.status_code}"
+                        log.warning(llm_error_msg)
+                        saw_error_from_llm = True
+                        break
+                    json_completion = None
+                    if "text/event-stream" not in resp.headers.get("content-type", "").lower():
+                        json_completion = _parse_json_completion(await resp.aread())
+                        if json_completion is None:
+                            llm_error_msg = "LLM returned an invalid JSON completion"
                             log.warning(llm_error_msg)
                             saw_error_from_llm = True
                             break
-                        # 200 but not SSE: still treat as fallback so the
-                        # rest of the parsing doesn't get confused
-                        llm_error_msg = f"LLM did not return SSE stream (content-type={content_type!r}); falling back"
-                        log.warning(llm_error_msg)
-                        saw_error_from_llm = True
-                        break
-                    if resp.status_code >= 400:
-                        body = await resp.aread()
-                        llm_error_msg = f"LLM HTTP {resp.status_code}: {body.decode('utf-8', errors='replace')[:300]}"
-                        log.warning(llm_error_msg)
-                        saw_error_from_llm = True
-                        break
+                        log.info("LLM returned a JSON completion")
                     # collect tool_calls + content
                     tool_calls_buf: dict[int, dict] = {}
                     content_parts: list[str] = []
                     finish_reason = None
-                    async for line in resp.aiter_lines():
-                        if not line.startswith("data:"):
-                            continue
-                        data = line[5:].strip()
-                        if data == "[DONE]":
-                            break
-                        try:
-                            evt = json.loads(data)
-                        except json.JSONDecodeError:
-                            continue
-                        choice = (evt.get("choices") or [{}])[0]
+                    async for choice in _completion_choices(resp, json_completion):
                         finish_reason = choice.get("finish_reason") or finish_reason
                         delta = choice.get("delta") or {}
                         # tool call deltas
@@ -166,7 +203,7 @@ async def stream_chat(history: list[dict], user_msg: str) -> AsyncIterator[dict]
                             # Detect platform-level error masquerading as content
                             # (e.g. devcto.com: "Please check sk-... key from the platform.")
                             if "Please check" in piece and "key" in piece.lower():
-                                llm_error_msg = f"key rejected by platform: {piece[:200]}"
+                                llm_error_msg = "LLM credential rejected by upstream provider"
                                 log.warning(llm_error_msg)
                                 saw_error_from_llm = True
                                 # do NOT yield this token to the user
@@ -189,7 +226,7 @@ async def stream_chat(history: list[dict], user_msg: str) -> AsyncIterator[dict]
             # the platform (e.g. devcto.com: "Please check sk key from the platform"),
             # we treat that as a soft failure and fall back.
             if full_content and "Please check" in full_content and "key" in full_content.lower():
-                llm_error_msg = f"key rejected by platform: {full_content[:200]}"
+                llm_error_msg = "LLM credential rejected by upstream provider"
                 log.warning(llm_error_msg)
                 saw_error_from_llm = True
                 break
