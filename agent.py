@@ -53,6 +53,33 @@ def _to_openai_messages(history: list[dict], user_msg: str, rag_context: str = "
     return msgs
 
 
+def _completion_shape(body: bytes) -> str:
+    """Report response shape without logging provider-controlled values."""
+    try:
+        payload = json.loads(body)
+    except (ValueError, UnicodeError):
+        return "non-JSON"
+    if not isinstance(payload, dict):
+        return "JSON non-object"
+    if payload.get("error"):
+        error = payload["error"]
+        if isinstance(error, dict):
+            code = error.get("code")
+            if isinstance(code, str) and code in (
+                "invalid_api_key", "insufficient_quota", "model_not_found",
+                "rate_limit_exceeded", "invalid_request_error",
+            ):
+                return f"JSON error ({code})"
+        return "JSON error envelope"
+    choices = payload.get("choices")
+    if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+        return "JSON without usable choices"
+    message = choices[0].get("message")
+    if not isinstance(message, dict):
+        return "JSON choice without message object"
+    return "JSON message with unusable content or tool calls"
+
+
 def _parse_json_completion(body: bytes) -> dict | None:
     try:
         payload = json.loads(body)
@@ -171,12 +198,35 @@ async def stream_chat(history: list[dict], user_msg: str) -> AsyncIterator[dict]
                         break
                     json_completion = None
                     if "text/event-stream" not in resp.headers.get("content-type", "").lower():
-                        json_completion = _parse_json_completion(await resp.aread())
+                        body = await resp.aread()
+                        json_completion = _parse_json_completion(body)
                         if json_completion is None:
-                            llm_error_msg = "LLM returned an invalid JSON completion"
-                            log.warning(llm_error_msg)
-                            saw_error_from_llm = True
-                            break
+                            log.warning("Unusable upstream response: %s", _completion_shape(body))
+                            if loop_idx == 0:
+                                # Some gateways reject streaming or tools. Retry once as plain chat.
+                                retry_payload = {
+                                    "model": payload["model"],
+                                    "messages": messages,
+                                    "stream": False,
+                                    "temperature": payload["temperature"],
+                                }
+                                retry = await client.post(
+                                    f"{config.OPENAI_BASE_URL}/chat/completions",
+                                    headers=headers,
+                                    json=retry_payload,
+                                    timeout=12.0,
+                                )
+                                log.info(
+                                    "Plain chat retry: HTTP %d, %s",
+                                    retry.status_code,
+                                    _completion_shape(retry.content),
+                                )
+                                if retry.is_success:
+                                    json_completion = _parse_json_completion(retry.content)
+                            if json_completion is None:
+                                llm_error_msg = "Upstream returned no usable model response"
+                                saw_error_from_llm = True
+                                break
                         log.info("LLM returned a JSON completion")
                     # collect tool_calls + content
                     tool_calls_buf: dict[int, dict] = {}
@@ -216,7 +266,7 @@ async def stream_chat(history: list[dict], user_msg: str) -> AsyncIterator[dict]
                         if not delta.get("content") and (delta.get("role") or "").startswith(""):
                             pass
             except httpx.HTTPError as e:
-                llm_error_msg = f"upstream error: {e}"
+                llm_error_msg = f"Upstream request failed ({type(e).__name__})"
                 log.warning(llm_error_msg)
                 saw_error_from_llm = True
                 break
