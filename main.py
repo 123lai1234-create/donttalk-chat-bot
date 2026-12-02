@@ -43,6 +43,7 @@ app.add_middleware(
     allow_origins=list(dict.fromkeys(
         [
             "https://donttalk.vercel.app",
+            "https://donttalk.pages.dev",
             "https://dontalk.vercel.app",
             "http://localhost:4321",
             "http://localhost:8000",
@@ -57,6 +58,7 @@ app.add_middleware(
 class ChatRequest(BaseModel):
     message: str = Field(..., min_length=1, max_length=2000)
     history: list[dict] = Field(default_factory=list)
+    smoke_test: bool = False
 
 
 @app.get("/healthz")
@@ -74,6 +76,13 @@ async def healthz():
 async def chat(req: ChatRequest):
     if not req.message.strip():
         raise HTTPException(400, "message is empty")
+
+    if req.smoke_test:
+        async def smoke_events():
+            yield {"event": "token", "data": json.dumps({"type": "token", "text": "smoke-test"})}
+            yield {"event": "done", "data": json.dumps({"type": "done", "smoke_test": True})}
+
+        return EventSourceResponse(smoke_events())
 
     async def event_gen():
         try:
